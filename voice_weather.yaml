@@ -1,0 +1,272 @@
+blueprint:
+  name: Voice weather (local first, then LLM)
+  description: >
+    Answers spoken weather questions from the weather entities you pick.
+    If the place isn't one of them, or the question needs something the local
+    forecast doesn't have, the original question goes to your LLM agent.
+
+    Places are matched on each weather entity's friendly name, so an entity
+    named "Concord" answers "what's the weather in Concord".
+  domain: automation
+  homeassistant:
+    min_version: "2024.10.0"
+  input:
+    weather_entities:
+      name: Local weather entities
+      description: Checked first. Each one is matched by its friendly name.
+      selector:
+        entity:
+          multiple: true
+          filter:
+            - domain: weather
+    default_entity:
+      name: Home weather entity
+      description: Used when no place is mentioned.
+      selector:
+        entity:
+          filter:
+            - domain: weather
+    llm_agent:
+      name: LLM agent for everything else
+      description: >
+        Pick your Claude agent. Do NOT pick "Home Assistant" here, it would
+        send the question straight back to this automation.
+      selector:
+        conversation_agent:
+    region_words:
+      name: State words to accept after a city
+      description: >
+        Comma separated. Lets "Concord California" match "Concord", while
+        "Concord New Hampshire" still goes to the LLM.
+      default: "California, CA"
+      selector:
+        text:
+
+mode: parallel
+max: 10
+
+triggers:
+  - trigger: conversation
+    command:
+      # what's the weather / how's the weather [today | in Concord | on Friday ...]
+      - "(what's|whats|what is|how's|hows|how is) [the] [current|local] (weather|forecast) [{rest}]"
+      # what's today's weather, what's the Concord forecast, how's tomorrow's weather
+      - "(what's|whats|what is|how's|hows|how is) {rest} (weather|forecast|weather forecast)"
+      # what will the weather be [like] tomorrow
+      - "(what|how) (will|is|does|would) the (weather|forecast) (be|look|going to be|gonna be|looking) [{rest}]"
+      - "(what's|whats|how's|hows) the (weather|forecast) (going to|gonna) (be|look) [{rest}]"
+      # what's it like outside, how's it looking outside tomorrow
+      - "(what's|whats|what is|how's|hows|how is) it [like|look|looking] (outside|out there) [{rest}]"
+      - "(what's|whats|what is|how's|hows|how is) it (going to be|gonna be) [like] (outside|out there) [{rest}]"
+      # tell me the weather, give me the forecast for Friday
+      - "(tell|give|show) me [the] (weather|forecast|weather forecast) [{rest}]"
+      - "(tell|give|show) me {rest} (weather|forecast|weather forecast)"
+      - "(check|get) the (weather|forecast|weather forecast) [{rest}]"
+      # weather, weather tomorrow, forecast for Friday
+      - "(weather|forecast|weather forecast) [{rest}]"
+
+variables:
+  entities: !input weather_entities
+  home_entity: !input default_entity
+  region_words: !input region_words
+
+  # Lowercase, no possessives, no punctuation, padded with spaces
+  phrase: >-
+    {{ '|' ~ (trigger.sentence | lower | replace('’', "'")
+       | regex_replace("'s\\b", '') | regex_replace("[^\\w\\s]", ' ')
+       | regex_replace("\\s+", ' ') | trim) ~ '|' }}
+
+  # Longest entity name found in the sentence wins
+  place: >-
+    {% set ns = namespace(id='', name='', label='') %}
+    {% set text = ' ' ~ phrase | replace('|', '') ~ ' ' %}
+    {% for e in (entities + [home_entity]) | unique %}
+      {% set label = (state_attr(e, 'friendly_name') or '')
+         | regex_replace('(?i)\\b(open ?weather ?map|owm|weather|forecast)\\b', '')
+         | regex_replace('\\s+', ' ') | trim %}
+      {% set name = label | lower | replace('’', "'")
+         | regex_replace("'s\\b", '') | regex_replace("[^\\w\\s]", ' ')
+         | regex_replace('\\s+', ' ') | trim %}
+      {% if name and (' ' ~ name ~ ' ') in text and name | length > ns.name | length %}
+        {% set ns.id = e %}{% set ns.name = name %}{% set ns.label = label %}
+      {% endif %}
+    {% endfor %}
+    {{ {'id': ns.id, 'name': ns.name, 'label': ns.label} }}
+
+  entity: "{{ place.id or home_entity }}"
+
+  # Which days / part of day were asked for, and what we did NOT understand
+  parsed: >-
+    {% set week = ['monday','tuesday','wednesday','thursday','friday','saturday','sunday'] %}
+    {% set today = now().date() %}
+    {% set ns = namespace(t=' ' ~ phrase | replace('|', '') ~ ' ', days=[], list=false, part='') %}
+    {% if place.name %}
+      {% set ns.t = ns.t | replace(' ' ~ place.name ~ ' ', ' @ ', 1) %}
+      {% for r in region_words.split(',') if r | trim %}
+        {% set ns.t = ns.t | replace(' @ ' ~ r | trim | lower ~ ' ', ' @ ') %}
+      {% endfor %}
+      {% set ns.t = ns.t | replace('@', ' ') %}
+    {% endif %}
+    {% if ns.t is search('\\btonight\\b') %}
+      {% set ns.part = 'night' %}{% set ns.days = ns.days + [0] %}
+      {% set ns.t = ns.t | regex_replace('\\btonight\\b', ' ') %}
+    {% endif %}
+    {% for p in ['morning', 'afternoon', 'evening', 'night'] %}
+      {% if not ns.part and ns.t is search('\\b' ~ p ~ '\\b') %}
+        {% set ns.part = p %}
+        {% set ns.t = ns.t | regex_replace('\\b' ~ p ~ '\\b', ' ') %}
+      {% endif %}
+    {% endfor %}
+    {% if ns.t is search('\\bday after tomorrow\\b') %}
+      {% set ns.days = ns.days + [2] %}
+      {% set ns.t = ns.t | regex_replace('\\bday after tomorrow\\b', ' ') %}
+    {% endif %}
+    {% if ns.t is search('\\btoday\\b') %}
+      {% set ns.days = ns.days + [0] %}
+      {% set ns.t = ns.t | regex_replace('\\btoday\\b', ' ') %}
+    {% endif %}
+    {% if ns.t is search('\\btomorrow\\b') %}
+      {% set ns.days = ns.days + [1] %}
+      {% set ns.t = ns.t | regex_replace('\\btomorrow\\b', ' ') %}
+    {% endif %}
+    {% for d in week %}
+      {% set away = (loop.index0 - today.weekday()) % 7 %}
+      {% if ns.t is search('\\bnext ' ~ d ~ '\\b') %}
+        {# "next Friday" = the Friday of next week #}
+        {% set ns.days = ns.days + [away + (7 if today.weekday() + away < 7 else 0)] %}
+      {% elif ns.t is search('\\b' ~ d ~ '\\b') %}
+        {% set ns.days = ns.days + [away] %}
+      {% endif %}
+      {% set ns.t = ns.t | regex_replace('\\b(next )?' ~ d ~ '\\b', ' ') %}
+    {% endfor %}
+    {% if ns.t is search('(?<!next )\\bweekend\\b') %}
+      {% set ns.days = ns.days + ([0] if today.weekday() == 6
+         else [5 - today.weekday(), 6 - today.weekday()]) %}
+      {% set ns.t = ns.t | regex_replace('\\bweekend\\b', ' ') %}
+    {% endif %}
+    {% set many = '\\b((next|coming) (few|couple|couple of|several) days|(?<!next )week)\\b' %}
+    {% if ns.t is search(many) %}
+      {% set ns.days = ns.days + [0, 1, 2, 3, 4] %}{% set ns.list = true %}
+      {% set ns.t = ns.t | regex_replace(many, ' ') %}
+    {% endif %}
+    {% set filler = '\\b(what|whats|how|hows|is|it|the|a|weather|forecast|like|will|would|be|do|does|going|gonna|to|look|looking|looks|for|in|at|on|of|near|around|over|this|coming|upcoming|and|tell|give|show|check|get|me|us|please|current|currently|local|right|now|outside|out|there|here|home|expected|supposed)\\b' %}
+    {% set left = ns.t | regex_replace(filler, ' ') | regex_replace('\\s+', ' ') | trim %}
+    {{ {'days': ns.days | unique | sort | list, 'part': ns.part,
+        'list': ns.list, 'unknown': left != ''} }}
+
+  days: "{{ parsed.days or [0] }}"
+
+  # Forecast type: hourly for parts of a day, otherwise the best one available
+  forecast_type: >-
+    {% set f = state_attr(entity, 'supported_features') | int(0) %}
+    {% if parsed.part %}{{ 'hourly' if f | bitwise_and(2) else 'none' }}
+    {% elif f | bitwise_and(1) %}daily
+    {% elif f | bitwise_and(4) %}twice_daily
+    {% elif f | bitwise_and(2) %}hourly
+    {% else %}none{% endif %}
+
+actions:
+  # ---- 1. Try the local entity ----
+  - if: "{{ not parsed.unknown and forecast_type != 'none' and has_value(entity) }}"
+    then:
+      - action: weather.get_forecasts
+        target:
+          entity_id: "{{ entity }}"
+        data:
+          type: "{{ forecast_type }}"
+        response_variable: forecast_data
+        continue_on_error: true
+
+  - variables:
+      answer: >-
+        {% set words = {'clear-night': 'clear', 'partlycloudy': 'partly cloudy',
+          'pouring': 'very rainy', 'snowy-rainy': 'a mix of snow and rain',
+          'lightning': 'stormy', 'lightning-rainy': 'stormy with rain',
+          'hail': 'icy with hail', 'fog': 'foggy', 'windy-variant': 'windy and cloudy',
+          'exceptional': 'extreme'} %}
+        {% set hours = {'morning': [6, 12], 'afternoon': [12, 18],
+          'evening': [17, 22], 'night': [20, 30]} %}
+        {% set at = ' in ' ~ place.label if place.label else '' %}
+        {% set fc = (forecast_data[entity].forecast or [])
+           if forecast_data is defined and forecast_data and entity in forecast_data else [] %}
+        {% set ns = namespace(out=[], ok=fc | length > 0) %}
+        {% for d in days %}
+          {% set midnight = today_at('00:00') + timedelta(days=d) %}
+          {% set span = hours.get(parsed.part, [0, 24]) %}
+          {% set start = midnight + timedelta(hours=span[0]) %}
+          {% set end = midnight + timedelta(hours=span[1]) %}
+          {% set mid = start + (end - start) / 2 %}
+          {% set f = namespace(hi=none, lo=none, rain=0, cond='', gap=none) %}
+          {% for x in fc %}
+            {% set when = as_local(as_datetime(x.datetime)) %}
+            {% if start <= when < end %}
+              {% set t = x.temperature %}
+              {% set low = x.templow if x.get('templow') is not none else t %}
+              {% if t is not none %}
+                {% set f.hi = t if f.hi is none else [f.hi, t] | max %}
+                {% set f.lo = low if f.lo is none else [f.lo, low] | min %}
+              {% endif %}
+              {% set f.rain = [f.rain, x.get('precipitation_probability') or 0] | max %}
+              {% set gap = (when - mid).total_seconds() | abs %}
+              {% if x.get('condition') and (f.gap is none or gap < f.gap) %}
+                {% set f.gap = gap %}{% set f.cond = x.condition %}
+              {% endif %}
+            {% endif %}
+          {% endfor %}
+          {% if f.hi is none %}
+            {% set ns.ok = false %}
+          {% else %}
+            {% set sky = words.get(f.cond, f.cond) or 'mixed' %}
+            {% set hi = f.hi | round(0) | int %}{% set lo = f.lo | round(0) | int %}
+            {% set wet = 'snow' if 'snow' in f.cond else 'rain' %}
+            {% set chance = f.rain | round(0) | int %}
+            {% set odds = ', with ' ~ ('an ' if chance in [80, 81, 82, 83, 84, 85, 86, 87, 88, 89] else 'a ')
+               ~ chance ~ ' percent chance of ' ~ wet if chance >= 20 else '' %}
+            {% set name = 'today' if d == 0 else 'tomorrow' if d == 1
+               else ('next ' if d > 6 else '') ~ midnight.strftime('%A') %}
+            {% set temp_now = state_attr(entity, 'temperature') %}
+            {% if parsed.list %}
+              {% set ns.out = ns.out + [name | title ~ ', ' ~ sky ~ ', high of ' ~ hi
+                 ~ ' and low of ' ~ lo ~ odds ~ '.'] %}
+            {% elif parsed.part %}
+              {% set label = ('tonight' if parsed.part == 'night' else 'this ' ~ parsed.part)
+                 if d == 0 else name ~ ' ' ~ parsed.part %}
+              {% set ns.out = ns.out + [label[0] | upper ~ label[1:] ~ at ~ ' will be ' ~ sky ~ ', '
+                 ~ ('around ' ~ hi if hi == lo else 'between ' ~ lo ~ ' and ' ~ hi)
+                 ~ ' degrees' ~ odds ~ '.'] %}
+            {% elif d == 0 and temp_now is not none %}
+              {% set feels = state_attr(entity, 'apparent_temperature') %}
+              {% set c = states(entity) %}
+              {% set ns.out = ns.out + ["It's " ~ temp_now | round(0) | int ~ ' degrees and '
+                 ~ words.get(c, c) ~ at
+                 ~ (', but it feels like ' ~ feels | round(0) | int
+                    if feels is not none and (feels - temp_now) | abs >= 5 else '')
+                 ~ ". Today's high is " ~ hi ~ ' and the low is ' ~ lo ~ odds ~ '.'] %}
+            {% else %}
+              {% set ns.out = ns.out + [name[0] | upper ~ name[1:] ~ at ~ ' will be ' ~ sky
+                 ~ ', with a high of ' ~ hi ~ ' and a low of ' ~ lo
+                 ~ (odds | replace(', with ', ', and ')) ~ '.'] %}
+            {% endif %}
+          {% endif %}
+        {% endfor %}
+        {{ (('For ' ~ place.label ~ '. ' if parsed.list and place.label else '') ~ ns.out | join(' ')) if ns.ok else '' }}
+
+  - choose:
+      - conditions: "{{ answer | trim != '' }}"
+        sequence:
+          - set_conversation_response: "{{ answer | trim }}"
+
+    # ---- 2. No local match: hand the original question to the LLM ----
+    default:
+      # No conversation_id on purpose: reusing the current one hands the LLM a
+      # half-finished chat log and the request can fail.
+      - action: conversation.process
+        data:
+          agent_id: !input llm_agent
+          text: "{{ trigger.sentence }}"
+        response_variable: llm
+        continue_on_error: true
+      - set_conversation_response: >-
+          {{ llm.response.speech.plain.speech
+             if llm is defined and llm and llm.response.speech.get('plain')
+             else "Sorry, I couldn't get the weather right now." }}
